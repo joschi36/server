@@ -477,6 +477,20 @@ class HintTextRoundState(QuizRoundAnswerState):
 
 
 @dataclass
+class ArtistCredit(DataClassDictMixin):
+    """A single answerable artist credit on a Music Quiz track."""
+
+    label: str
+    # other accepted spellings of the credited artist (name and sort-name variants)
+    aliases: list[str] = field(default_factory=list)
+
+    class Config(BaseConfig):
+        """Mashumaro configuration."""
+
+        forbid_extra_keys = True
+
+
+@dataclass
 class MusicQuizRound(DataClassDictMixin):
     """A single Music Quiz round."""
 
