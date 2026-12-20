@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncGenerator, Coroutine, Iterator
 from contextlib import contextmanager
@@ -27,9 +28,10 @@ from music_assistant_models.errors import (
     InvalidDataError,
     MediaNotFoundError,
 )
-from music_assistant_models.media_items import Playlist, ProviderMapping, Track
+from music_assistant_models.media_items import ItemMapping, Playlist, ProviderMapping, Track
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
+from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.music.recency import RecencySnapshot
@@ -60,17 +62,24 @@ from music_assistant.providers.music_quiz import (
 from music_assistant.providers.music_quiz.answer_types import get_answer_type
 from music_assistant.providers.music_quiz.answer_types.base import QuizAnswerSubmissionPayload
 from music_assistant.providers.music_quiz.errors import (
+    MusicQuizAlreadyAnsweredError,
     MusicQuizGameActiveError,
     MusicQuizInvalidAnswerError,
     MusicQuizNoGameError,
     MusicQuizNoPlaybackTargetError,
+    MusicQuizNotActiveThisRoundError,
     MusicQuizUnknownPlayerError,
     MusicQuizWrongPhaseError,
 )
 from music_assistant.providers.music_quiz.game import finish_game as finish_game_state
 from music_assistant.providers.music_quiz.game import get_current_round
+from music_assistant.providers.music_quiz.game import (
+    remove_player as remove_game_player,
+)
 from music_assistant.providers.music_quiz.models import (
+    ArtistCredit,
     HintTextRoundState,
+    MultiArtistRoundState,
     MultipleChoiceRoundState,
     MultipleChoiceSuggestion,
     MusicQuizAnswerType,
@@ -113,6 +122,7 @@ GUEST_COMMANDS = (
     "music_quiz/heartbeat",
     "music_quiz/submit_answer",
     "music_quiz/answer",
+    "music_quiz/artist_suggestions",
     "music_quiz/ready",
 )
 LISTEN_IN_COMMANDS = (
@@ -318,6 +328,55 @@ def _make_title_reveal_round(
     )
 
 
+ARTIST_CREDITS = ("hidden artist one", "hidden artist two", "hidden artist three")
+
+
+def _make_artist_round(
+    round_index: int,
+    _previous_rounds: list[MusicQuizRound],
+) -> MusicQuizRound:
+    """Return a deterministic Guess the Artist round with three hidden credits."""
+    return MusicQuizRound(
+        round_index=round_index,
+        track_uri=f"library://track/artist-secret-{round_index}",
+        answer_label=f"round {round_index} secret title",
+        answer_state=MultiArtistRoundState(
+            credits=[ArtistCredit(label=label) for label in ARTIST_CREDITS],
+        ),
+        image_url=f"https://img/artist-secret-{round_index}",
+        # shorter than the answer duration, so a round's deadline is the track's end
+        duration=10.0,
+    )
+
+
+def _pool_track(item_id: str, name: str, artists: list[str]) -> Track:
+    """Return a minimal source-pool track credited to the given artist names."""
+    return Track(
+        item_id=item_id,
+        provider="prov",
+        name=name,
+        duration=180,
+        artists=UniqueList(
+            [
+                ItemMapping(
+                    media_type=MediaType.ARTIST,
+                    item_id=f"artist-{item_id}-{index}",
+                    provider="prov",
+                    name=artist,
+                )
+                for index, artist in enumerate(artists)
+            ]
+        ),
+        provider_mappings={
+            ProviderMapping(
+                item_id=item_id,
+                provider_domain="prov",
+                provider_instance="prov",
+            )
+        },
+    )
+
+
 def _create_ai_plugin(instance_id: str = "ai--test") -> MagicMock:
     """Create a mock plugin provider exposing a single AI engine."""
     provider = MagicMock(spec=PluginProvider)
@@ -362,6 +421,7 @@ def _create_plugin(
     plugin._reveal_playback_task = None
     plugin._unregister_handles = []
     plugin._join_url = None
+    plugin._artist_lookup_last = {}
     plugin.mass.cache.get = AsyncMock(return_value=None)
     plugin.mass.cache.set = AsyncMock()
     sendspin_provider = MagicMock()
@@ -609,6 +669,34 @@ def _timeline_answer_state(game_round: MusicQuizRound) -> TimelineRoundState:
     return game_round.answer_state
 
 
+def _artist_round_state(game_round: MusicQuizRound) -> MultiArtistRoundState:
+    """Return multi-artist state from a test round."""
+    assert isinstance(game_round.answer_state, MultiArtistRoundState)
+    return game_round.answer_state
+
+
+def _artist_round_token(plugin: MusicQuizPlugin, round_index: int = 0) -> str:
+    """Return the submission token of a started Guess the Artist round."""
+    game = plugin._game
+    assert game is not None
+    return _artist_round_state(game.rounds[round_index]).round_token
+
+
+def _artist_submission(
+    round_token: str,
+    artist_entries: list[str],
+    *,
+    action: str = "submit",
+) -> dict[str, Any]:
+    """Return a multi-artist submission payload for the given round token."""
+    return {
+        "answer_type": "multi_artist",
+        "round_token": round_token,
+        "action": action,
+        "artist_entries": artist_entries,
+    }
+
+
 def _broadcast_states(plugin: MusicQuizPlugin) -> list[dict[str, Any]]:
     """Return the state payload of every game_updated broadcast, in order."""
     return [
@@ -700,6 +788,51 @@ async def _create_started_title_reveal_game(
             round_count=1,
             source_uris=["library://playlist/1"],
             name="Title Quiz",
+        )
+        player_ids: dict[str, str] = {}
+        for player_name in player_names:
+            result = await plugin.join_game(player_name)
+            player_ids[player_name] = result["player_id"]
+        await plugin.start_game()
+    return player_ids
+
+
+@contextmanager
+def _artist_game_patch() -> Iterator[None]:
+    """Patch Guess the Artist initialization and round preparation to test fixtures."""
+    with (
+        patch(
+            "music_assistant.providers.music_quiz.quiz_types.guess_the_artist."
+            "GuessTheArtistQuizType.initialize",
+            new=AsyncMock(),
+        ),
+        patch(
+            "music_assistant.providers.music_quiz.quiz_types.guess_the_artist."
+            "GuessTheArtistQuizType.prepare_round",
+            new=AsyncMock(side_effect=_make_artist_round),
+        ),
+    ):
+        yield
+
+
+async def _create_started_artist_game(
+    plugin: MusicQuizPlugin,
+    player_names: tuple[str, ...] = ("Alice", "Bob"),
+    round_count: int = 2,
+    *,
+    artist_suggestions: bool = True,
+) -> dict[str, str]:
+    """Create and start a Guess the Artist game, returning name-to-player credentials."""
+    with (
+        _artist_game_patch(),
+        patch("music_assistant.providers.music_quiz.time.time", return_value=1000.0),
+    ):
+        await plugin.create_game(
+            quiz_type="guess_the_artist",
+            round_count=round_count,
+            source_uris=["library://playlist/1"],
+            name="Artist Quiz",
+            artist_suggestions=artist_suggestions,
         )
         player_ids: dict[str, str] = {}
         for player_name in player_names:
@@ -2082,12 +2215,14 @@ async def test_available_quiz_types_reflect_ai_engine_availability() -> None:
         "guess_the_song",
         "music_timeline",
         "title_reveal",
+        "guess_the_artist",
     ]
     providers.return_value = [MagicMock()]
     assert await plugin.available_quiz_types() == [
         "guess_the_song",
         "music_timeline",
         "title_reveal",
+        "guess_the_artist",
     ]
     providers.return_value = [_create_ai_plugin()]
     assert await plugin.available_quiz_types() == [
@@ -2095,6 +2230,7 @@ async def test_available_quiz_types_reflect_ai_engine_availability() -> None:
         "music_timeline",
         "trivia",
         "title_reveal",
+        "guess_the_artist",
     ]
 
 
@@ -7324,3 +7460,464 @@ async def test_title_reveal_waits_for_the_artist_bonus_before_revealing() -> Non
     assert _phase(plugin) == MusicQuizPhase.REVEAL
     assert state["you"]["artist_bonus"]["done"] is True
     assert _broadcast_states(plugin)[-1]["artist_bonus_mode"] == "free_text"
+
+
+@pytest.mark.asyncio
+async def test_artist_state_privacy() -> None:  # noqa: PLR0915
+    """Artist rounds leak neither credits, guesses nor the song before the reveal."""
+    plugin = _create_plugin()
+    signal = cast("MagicMock", plugin.signal_provider_event)
+    clock = "music_assistant.providers.music_quiz.time.time"
+
+    with _artist_game_patch():
+        with patch(clock, return_value=1000.0):
+            await plugin.create_game(
+                quiz_type="guess_the_artist",
+                round_count=1,
+                source_uris=["library://playlist/1"],
+                name="Artist Quiz",
+            )
+            info = await plugin.get_game_info()
+            alice_id = (await plugin.join_game("Alice"))["player_id"]
+            bob_id = (await plugin.join_game("Bob"))["player_id"]
+            # lobby: the prepared round is not part of any history yet
+            host = await plugin.get_game()
+            assert info is not None
+            assert (info["quiz_type"], info["artist_suggestions"]) == (
+                "guess_the_artist",
+                True,
+            )
+            assert host is not None
+            assert host["rounds"] == []
+            assert set(host["playback"]) == {"mode", "venue_player_id", "venue_player_name"}
+            await plugin.start_game()
+
+        game = plugin._game
+        assert game is not None
+        game_round = game.rounds[0]
+        assert game_round.track_uri is not None
+        assert game_round.image_url is not None
+        track_uri = game_round.track_uri
+        image_url = game_round.image_url
+
+        with patch(clock, return_value=1002.0):
+            own = cast(
+                "dict[str, Any]",
+                await plugin.submit_answer(
+                    alice_id, _artist_submission(_artist_round_token(plugin), ["private guess"])
+                ),
+            )
+        assert own["you"]["answer"]["artist_entries"] == ["private guess"]
+        assert "points" not in own["you"]["answer"]
+
+        public = await plugin.get_public_state()
+        host = await plugin.get_game()
+        event = signal.call_args.args[0]["state"]
+        other = await plugin.get_player_state(bob_id)
+
+        assert public is not None
+        assert host is not None
+        assert public["artist_suggestions"] is True
+        assert public["current_round"]["artist_count"] == 3
+        assert set(host["rounds"][0]) == {
+            "round_index",
+            "started_at",
+            "deadline",
+            "auto_advance_at",
+            "question",
+            "artist_count",
+            "round_token",
+        }
+        for sentinel in (
+            "private guess",
+            "secret title",
+            "hidden artist",
+            track_uri,
+            image_url,
+            alice_id,
+            bob_id,
+        ):
+            assert sentinel not in json.dumps([public, host, event, other])
+            for broadcast in _broadcast_states(plugin):
+                assert sentinel not in json.dumps(broadcast)
+
+        with patch(clock, return_value=1004.0):
+            await plugin.submit_answer(
+                bob_id,
+                _artist_submission(_artist_round_token(plugin), [], action="skip"),
+            )
+        assert _phase(plugin) == MusicQuizPhase.REVEAL
+        host = await plugin.get_game()
+        assert host is not None
+        # revealed history is fully available to the host again
+        assert host["rounds"][0]["answer_label"] == "round 0 secret title"
+        assert host["rounds"][0]["track_uri"] == track_uri
+        assert host["rounds"][0]["image_url"] == image_url
+        assert [credit["label"] for credit in host["rounds"][0]["credits"]] == list(ARTIST_CREDITS)
+
+        with patch(clock, return_value=1100.0):
+            await plugin.next_round()
+        assert _phase(plugin) == MusicQuizPhase.FINISHED
+        finished = _broadcast_states(plugin)[-1]
+        assert finished["current_round"]["artist_labels"] == list(ARTIST_CREDITS)
+
+    # other games keep their full host round history before the reveal
+    with patch(clock, return_value=1200.0):
+        await _create_started_game(plugin, player_names=("Alice",), round_count=1)
+        host = await plugin.get_game()
+    assert host is not None
+    assert host["rounds"][0]["answer_label"] == "Artist - Correct 0"
+    assert host["rounds"][0]["track_uri"] == "library://track/0"
+
+
+@pytest.mark.asyncio
+async def test_artist_lookup_access() -> None:  # noqa: PLR0915
+    """The autocomplete command serves the game's own index under strict bounds."""
+    plugin = _create_plugin()
+    registered: dict[str, APICommandHandler] = {}
+
+    def _register(command: str, handler: Any, **kwargs: Any) -> Any:
+        registered[command] = APICommandHandler.parse(command, handler, **kwargs)
+        return MagicMock()
+
+    cast("MagicMock", plugin.mass).register_api_command.side_effect = _register
+    await plugin.loaded_in_mass()
+
+    handler = registered["music_quiz/artist_suggestions"]
+    arguments = parse_arguments(
+        handler.signature,
+        handler.type_hints,
+        {
+            "player_id": "quiz-player",
+            "round_token": "round-token",
+            "artist_query": "da",
+            "artist_entries": [],
+        },
+    )
+    assert arguments["artist_query"] == "da"
+
+    signal = cast("MagicMock", plugin.signal_provider_event)
+    clock = "music_assistant.providers.music_quiz.time.time"
+    monotonic = {"now": 0.0}
+    source_pool = {
+        "prov://track/1": _pool_track("1", "One", ["Daft Punk", "Justice"]),
+        "prov://track/2": _pool_track("2", "Two", ["Kanye West", "The Weeknd"]),
+    }
+    with (
+        patch(
+            "music_assistant.providers.music_quiz.quiz_types.guess_the_artist."
+            "GuessTheArtistQuizType._get_source_track_pool",
+            new=AsyncMock(return_value=source_pool),
+        ),
+        patch(
+            "music_assistant.providers.music_quiz.quiz_types.guess_the_artist."
+            "GuessTheArtistQuizType.prepare_round",
+            new=AsyncMock(side_effect=_make_artist_round),
+        ),
+        patch(
+            "music_assistant.providers.music_quiz.time.monotonic",
+            side_effect=lambda: monotonic["now"],
+        ),
+    ):
+        with patch(clock, return_value=1000.0):
+            await plugin.create_game(
+                quiz_type="guess_the_artist",
+                round_count=1,
+                source_uris=["library://playlist/1"],
+                name="Artist Quiz",
+            )
+            alice_id = (await plugin.join_game("Alice"))["player_id"]
+            # Bob only needs to be present so Alice's answer does not complete the round
+            await plugin.join_game("Bob")
+            # a lookup outside the answering phase is a phase error
+            with pytest.raises(MusicQuizWrongPhaseError):
+                await plugin.artist_suggestions(alice_id, "any-token", "kany", [])
+            await plugin.start_game()
+        round_token = _artist_round_token(plugin)
+
+        with patch(clock, return_value=1001.0):
+            broadcast_count = signal.call_count
+            suggestions = await plugin.artist_suggestions(alice_id, round_token, "kany", [])
+        assert [row["name"] for row in suggestions] == ["Kanye West"]
+        assert all(set(row) == {"name", "key"} for row in suggestions)
+        # the lookup is a pure read: no broadcast and no presence refresh
+        assert signal.call_count == broadcast_count
+        game = plugin._game
+        assert game is not None
+        assert game.players[alice_id].last_seen == 1000.0
+
+        with patch(clock, return_value=1001.5):
+            # the rate limit silently drops requests that arrive too fast
+            assert await plugin.artist_suggestions(alice_id, round_token, "justice", []) == []
+            monotonic["now"] += 0.2
+            repeated = await plugin.artist_suggestions(alice_id, round_token, "kany", [])
+            assert [row["name"] for row in repeated] == ["Kanye West"]
+
+            # a query too short to filter answers empty instead of erroring
+            monotonic["now"] += 0.2
+            assert await plugin.artist_suggestions(alice_id, round_token, "k", []) == []
+
+            # bounds are validated like a submission
+            for artist_query, artist_entries in (
+                ("x" * 201, []),
+                ("kany", [""]),
+                ("kany", ["x" * 201]),
+            ):
+                with pytest.raises(MusicQuizInvalidAnswerError):
+                    await plugin.artist_suggestions(
+                        alice_id, round_token, artist_query, artist_entries
+                    )
+
+            with pytest.raises(MusicQuizUnknownPlayerError):
+                await plugin.artist_suggestions("not-a-player", round_token, "kany", [])
+
+            # the round token is scoped to the answering round
+            with pytest.raises(MusicQuizInvalidAnswerError):
+                await plugin.artist_suggestions(alice_id, "stale-token", "kany", [])
+
+            # the server deadline closes the lookup even with the reveal timer
+            # still pending
+            with (
+                patch(clock, return_value=1010.5),
+                pytest.raises(MusicQuizWrongPhaseError),
+            ):
+                await plugin.artist_suggestions(alice_id, round_token, "kany", [])
+            assert _phase(plugin) == MusicQuizPhase.ANSWERING
+
+            # an already-locked player gets no further suggestions
+            with patch(clock, return_value=1002.0):
+                await plugin.submit_answer(
+                    alice_id, _artist_submission(round_token, ["hidden artist one"])
+                )
+                assert await plugin.artist_suggestions(alice_id, round_token, "kany", []) == []
+
+    # a non-artist game rejects the lookup outright
+    other_plugin = _create_plugin()
+    with patch(clock, return_value=1000.0):
+        other_ids = await _create_started_game(other_plugin, player_names=("Alice",))
+        with pytest.raises(MusicQuizInvalidAnswerError):
+            await other_plugin.artist_suggestions(other_ids["Alice"], "token", "kany", [])
+
+    # a game with suggestions disabled answers empty
+    disabled_plugin = _create_plugin()
+    with (
+        patch(
+            "music_assistant.providers.music_quiz.quiz_types.guess_the_artist."
+            "GuessTheArtistQuizType._get_source_track_pool",
+            new=AsyncMock(return_value=source_pool),
+        ),
+        patch(
+            "music_assistant.providers.music_quiz.quiz_types.guess_the_artist."
+            "GuessTheArtistQuizType.prepare_round",
+            new=AsyncMock(side_effect=_make_artist_round),
+        ),
+        patch(clock, return_value=1000.0),
+    ):
+        await disabled_plugin.create_game(
+            quiz_type="guess_the_artist",
+            round_count=1,
+            source_uris=["library://playlist/1"],
+            artist_suggestions=False,
+        )
+        disabled_id = (await disabled_plugin.join_game("Alice"))["player_id"]
+        await disabled_plugin.start_game()
+        with patch(clock, return_value=1001.0):
+            assert (
+                await disabled_plugin.artist_suggestions(
+                    disabled_id, _artist_round_token(disabled_plugin), "kany", []
+                )
+                == []
+            )
+
+
+@pytest.mark.asyncio
+async def test_artist_round_lifecycle() -> None:  # noqa: PLR0915
+    """Answers lock once, respect the server deadline and score at the reveal."""
+    plugin = _create_plugin()
+    clock = "music_assistant.providers.music_quiz.time.time"
+
+    with _artist_game_patch():
+        with patch(clock, return_value=1000.0):
+            await plugin.create_game(
+                quiz_type="guess_the_artist",
+                round_count=2,
+                source_uris=["library://playlist/1"],
+                name="Artist Quiz",
+            )
+            alice_id = (await plugin.join_game("Alice"))["player_id"]
+            bob_id = (await plugin.join_game("Bob"))["player_id"]
+            await plugin.start_game()
+
+        round_token = _artist_round_token(plugin)
+        host = await plugin.get_game()
+        assert host is not None
+        # the prefetched next round stays out of every history until it starts
+        assert len(host["rounds"]) == 1
+
+        with (
+            patch(clock, return_value=1001.0),
+            pytest.raises(MusicQuizUnknownPlayerError),
+        ):
+            await plugin.submit_answer("not-a-player", _artist_submission(round_token, ["x"]))
+        with (
+            patch(clock, return_value=1001.0),
+            pytest.raises(MusicQuizInvalidAnswerError, match="does not match"),
+        ):
+            await plugin.submit_answer(
+                alice_id, {"answer_type": "multiple_choice", "suggestion_id": "correct_0"}
+            )
+
+        # a late joiner waits for the next round
+        with patch(clock, return_value=1002.0):
+            charlie_id = (await plugin.join_game("Charlie"))["player_id"]
+            with pytest.raises(MusicQuizNotActiveThisRoundError):
+                await plugin.submit_answer(
+                    charlie_id, _artist_submission(round_token, ["hidden artist one"])
+                )
+
+        with patch(clock, return_value=1003.0):
+            state = cast(
+                "dict[str, Any]",
+                await plugin.submit_answer(
+                    alice_id,
+                    _artist_submission(round_token, ["hidden artist one", "hidden artist two"]),
+                ),
+            )
+        assert state["you"]["answer"]["artist_entries"] == [
+            "hidden artist one",
+            "hidden artist two",
+        ]
+        assert "points" not in state["you"]["answer"]
+
+        with (
+            patch(clock, return_value=1004.0),
+            pytest.raises(MusicQuizAlreadyAnsweredError),
+        ):
+            await plugin.submit_answer(
+                alice_id, _artist_submission(round_token, ["hidden artist three"])
+            )
+
+        # a reconnect keeps the locked answer without unlocking it
+        with patch(clock, return_value=1005.0):
+            assert await plugin.heartbeat(alice_id) is True
+            reloaded = await plugin.get_player_state(alice_id)
+        assert reloaded["you"]["answer"]["artist_entries"] == [
+            "hidden artist one",
+            "hidden artist two",
+        ]
+
+        # Bob skipping completes the round and reveals it early
+        with patch(clock, return_value=1006.0):
+            await plugin.submit_answer(bob_id, _artist_submission(round_token, [], action="skip"))
+        revealed = _broadcast_states(plugin)[-1]
+        assert revealed["phase"] == MusicQuizPhase.REVEAL
+        assert revealed["current_round"]["artist_labels"] == list(ARTIST_CREDITS)
+        assert revealed["players"][0]["last_answer"] == {
+            "matched_artists": ["hidden artist one", "hidden artist two"],
+            "matched_count": 2,
+            "correct": True,
+            "points": 833,
+        }
+
+        # a removed player cannot submit anymore
+        game = plugin._game
+        assert game is not None
+        remove_game_player(game, bob_id, get_answer_type(MusicQuizAnswerType.MULTI_ARTIST)())
+        with (
+            patch(clock, return_value=1007.0),
+            pytest.raises(MusicQuizUnknownPlayerError),
+        ):
+            await plugin.submit_answer(bob_id, _artist_submission(round_token, ["x"]))
+
+        # the reveal cannot run twice
+        with (
+            patch(clock, return_value=1008.0),
+            pytest.raises(MusicQuizWrongPhaseError),
+        ):
+            await plugin.reveal()
+
+        with patch(clock, return_value=1100.0):
+            await plugin.next_round()
+        new_token = _artist_round_token(plugin, 1)
+        assert new_token != round_token
+        # the old round's token cannot answer the next round
+        with (
+            patch(clock, return_value=1101.0),
+            pytest.raises(MusicQuizInvalidAnswerError, match="Round token"),
+        ):
+            await plugin.submit_answer(
+                charlie_id, _artist_submission(round_token, ["hidden artist one"])
+            )
+        with patch(clock, return_value=1102.0):
+            await plugin.submit_answer(
+                charlie_id, _artist_submission(new_token, ["hidden artist one"])
+            )
+
+        # the server deadline is authoritative even while the reveal timer is late
+        with (
+            patch(clock, return_value=1110.5),
+            pytest.raises(MusicQuizWrongPhaseError),
+        ):
+            await plugin.submit_answer(
+                alice_id, _artist_submission(new_token, ["hidden artist two"])
+            )
+        assert _phase(plugin) == MusicQuizPhase.ANSWERING
+        with patch(clock, return_value=1111.0):
+            await plugin.reveal()
+
+        with patch(clock, return_value=1200.0):
+            await plugin.next_round()
+        finished = _broadcast_states(plugin)[-1]
+        assert finished["phase"] == MusicQuizPhase.FINISHED
+        assert [player["name"] for player in finished["players"]] == ["Alice", "Charlie"]
+        assert [player["score"] for player in finished["players"]] == [833, 667]
+        assert finished["players"][1]["last_answer"]["points"] == 667
+        host = await plugin.get_game()
+        assert host is not None
+        assert host["rounds"][1]["answer_label"] == "round 1 secret title"
+
+
+@pytest.mark.asyncio
+async def test_artist_replay_token() -> None:
+    """A replayed round gets a fresh token: old tokens cannot answer it."""
+    plugin = _create_plugin()
+    clock = "music_assistant.providers.music_quiz.time.time"
+
+    with _artist_game_patch():
+        with patch(clock, return_value=1000.0):
+            await plugin.create_game(
+                quiz_type="guess_the_artist",
+                round_count=1,
+                source_uris=["library://playlist/1"],
+                name="Artist Quiz",
+            )
+            alice_id = (await plugin.join_game("Alice"))["player_id"]
+            await plugin.start_game()
+            old_token = _artist_round_token(plugin)
+            await plugin.submit_answer(
+                alice_id, _artist_submission(old_token, ["hidden artist one"])
+            )
+            # her single answer completed the round and revealed it
+            assert _phase(plugin) == MusicQuizPhase.REVEAL
+            await plugin.next_round()
+        assert _phase(plugin) == MusicQuizPhase.FINISHED
+
+        with patch(clock, return_value=1100.0):
+            await plugin.reset(auto_start=True)
+            await plugin.start_game()
+        replay_token = _artist_round_token(plugin)
+        assert replay_token != old_token
+
+        with patch(clock, return_value=1101.0):
+            with pytest.raises(MusicQuizInvalidAnswerError, match="Round token"):
+                await plugin.submit_answer(
+                    alice_id, _artist_submission(old_token, ["hidden artist two"])
+                )
+            state = cast(
+                "dict[str, Any]",
+                await plugin.submit_answer(
+                    alice_id, _artist_submission(replay_token, ["hidden artist two"])
+                ),
+            )
+        # her single answer revealed the replayed round
+        assert state["you"]["answer"]["points"] == 667

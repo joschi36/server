@@ -8,7 +8,9 @@ chronological timeline with optional artist and title bonuses. Trivia uses
 AI-worded multiple-choice questions grounded in selected library metadata.
 Title Reveal uses free-text guesses against the song title, whose letters are
 uncovered one by one while the song plays, with a bonus for the first correct
-guess and an optional artist bonus once the title is solved.
+guess and an optional artist bonus once the title is solved. Guess the Artist
+plays a track and asks the players to name every artist credited on it, with
+optional name autocomplete drawn from the game's own sources.
 
 Playback is hosted by a SharedPlaybackSession in one of two modes selected for
 each game:
@@ -34,21 +36,25 @@ The public game state is guest-safe by construction. Common state contains:
   ``preparing`` is true while a reset loads the sources and first round of the
   next run. ``join_url`` is included once resolved and omitted until then.
   Private player IDs never appear in broadcasts. Trivia additionally
-  exposes its canonical ``language`` and ``play_reveal_audio`` setting.
+  exposes its canonical ``language`` and ``play_reveal_audio`` setting;
+  Guess the Artist exposes its ``artist_suggestions`` setting.
 - answering rounds expose common timing and question fields plus a strategy
   fragment. Multiple-choice exposes opaque ``suggestions``. Timeline exposes
   the revealed shared ``timeline`` and redacted ``bonus_definitions``; the
   current song, year, correct placement and bonus answers remain protected.
   Hint-text exposes the title ``mask`` (unrevealed letters as null, other
   characters always shown); the title, its reveal order and every guess text
-  remain protected.
+  remain protected. Multi-artist exposes the round's ``artist_count`` and
+  its opaque ``round_token``; the credited artists and every locked guess
+  remain protected until the reveal.
 - reveal/finished rounds additionally expose common ``answer_label``,
   ``track_uri``, ``image_url``, ``duration``, ``audio_started_at`` and
   ``ended_at`` fields. ``audio_started_at`` is when the round's track became
   audible: it trails ``started_at`` by the playback startup latency, so clients
   following the audio (e.g. synced lyrics) should prefer it over ``started_at``.
-  The answer strategy adds the revealed correct option or timeline entry and
-  answer-specific player results. ``auto_advance_at`` contains the authoritative
+  The answer strategy adds the revealed correct option or timeline entry, the
+  credited artist labels for multi-artist rounds, and answer-specific player
+  results. ``auto_advance_at`` contains the authoritative
   next-round deadline when the backend scheduled automatic advancement.
   ``fastest`` names the player with the round's quickest correct answer and its
   seconds, or is null when nobody was correct. ``result`` counts the players who
@@ -60,9 +66,10 @@ The public game state is guest-safe by construction. Common state contains:
 Guests authenticate through the standard guest access flow (join code in
 the join URL) and register themselves as quiz player via ``music_quiz/join``,
 which returns their private ``player_id``. That ID acts as the player's
-credential for ``music_quiz/submit_answer``, ``music_quiz/ready``,
-``music_quiz/heartbeat`` and ``music_quiz/state`` and must be kept client-side.
-The compatibility ``music_quiz/answer`` command remains multiple-choice only.
+credential for ``music_quiz/submit_answer``, ``music_quiz/artist_suggestions``,
+``music_quiz/ready``, ``music_quiz/heartbeat`` and ``music_quiz/state`` and must
+be kept client-side. The compatibility ``music_quiz/answer`` command remains
+multiple-choice only.
 """
 
 from __future__ import annotations
@@ -127,6 +134,9 @@ from music_assistant.providers.music_quiz.answer_types.base import (
     QuizAnswerSubmissionPayload,
     QuizAnswerType,
 )
+from music_assistant.providers.music_quiz.answer_types.multi_artist import (
+    MAX_ARTIST_ENTRY_LENGTH,
+)
 from music_assistant.providers.music_quiz.answer_types.multiple_choice import (
     MultipleChoiceSubmission,
 )
@@ -137,6 +147,7 @@ from music_assistant.providers.music_quiz.errors import (
     MusicQuizInvalidAnswerError,
     MusicQuizNoGameError,
     MusicQuizNoPlaybackTargetError,
+    MusicQuizNotActiveThisRoundError,
     MusicQuizUnknownPlayerError,
     MusicQuizWrongPhaseError,
 )
@@ -160,6 +171,7 @@ from music_assistant.providers.music_quiz.game import (
 )
 from music_assistant.providers.music_quiz.models import (
     DEFAULT_TRIVIA_LANGUAGE,
+    MultiArtistRoundState,
     MusicQuizAnswerType,
     MusicQuizConfig,
     MusicQuizDifficulty,
@@ -182,6 +194,9 @@ from music_assistant.providers.music_quiz.quiz_types import (
 from music_assistant.providers.music_quiz.quiz_types.base import (
     QuizType,
     is_supported_source,
+)
+from music_assistant.providers.music_quiz.quiz_types.guess_the_artist import (
+    GuessTheArtistQuizType,
 )
 from music_assistant.providers.music_quiz.stats import (
     MusicQuizStats,
@@ -226,6 +241,11 @@ REPLAY_AUTO_START_SECONDS = 30
 # minimum time players get to see the reveal/scoreboard before the game
 # advances, even when the round track has (almost) finished playing
 MIN_REVEAL_SECONDS = 10.0
+
+# upper bound of one artist autocomplete query, in Unicode code points
+MAX_ARTIST_QUERY_LENGTH = 200
+# minimum spacing between two accepted autocomplete lookups of one player
+ARTIST_LOOKUP_MIN_INTERVAL_SECONDS = 0.2
 
 # a track is not audible the instant playback is commanded: the stream still has to be
 # resolved, encoded and buffered by the receiver. ASSUMED_AUDIO_START_LATENCY is what we
@@ -295,6 +315,8 @@ class MusicQuizPlugin(PluginProvider):
         # public state is broadcast from sync code paths that cannot await the join URL,
         # and the guest-scope getter must not mint a join code as a side effect
         self._join_url: str | None = None
+        # monotonic timestamp of each player's last accepted autocomplete lookup
+        self._artist_lookup_last: dict[str, float] = {}
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -339,6 +361,7 @@ class MusicQuizPlugin(PluginProvider):
             ("music_quiz/heartbeat", self.heartbeat),
             ("music_quiz/submit_answer", self.submit_answer),
             ("music_quiz/answer", self.answer),
+            ("music_quiz/artist_suggestions", self.artist_suggestions),
             ("music_quiz/ready", self.ready),
         )
         for command, handler in guest_commands:
@@ -404,6 +427,7 @@ class MusicQuizPlugin(PluginProvider):
         answer_duration: int = 30,
         source_uris: list[str] | None = None,
         include_similar_music: bool = False,
+        artist_suggestions: bool = True,
         name: str | None = None,
         difficulty: str = MusicQuizDifficulty.NORMAL.value,
         language: str = DEFAULT_TRIVIA_LANGUAGE,
@@ -424,6 +448,7 @@ class MusicQuizPlugin(PluginProvider):
         :param answer_duration: Answering duration in seconds.
         :param source_uris: Track, playlist, album, artist or genre URIs to draw rounds from.
         :param include_similar_music: Add bounded similar tracks to the selected source pool.
+        :param artist_suggestions: Offer Guess the Artist name autocomplete from the sources.
         :param name: Optional game name.
         :param difficulty: Guess-the-song difficulty ("easy", "normal" or "hard").
         :param language: Language tag for Trivia question content.
@@ -467,6 +492,7 @@ class MusicQuizPlugin(PluginProvider):
                 answer_duration=answer_duration,
                 source_uris=source_uris or [],
                 include_similar_music=include_similar_music,
+                artist_suggestions=artist_suggestions,
                 name=_clean_game_name(name),
                 playback_mode=effective_mode,
                 venue_player_id=effective_player_id,
@@ -534,6 +560,7 @@ class MusicQuizPlugin(PluginProvider):
                 self._quiz_type = quiz_strategy
                 self._answer_type = answer_strategy
                 self._next_round_task = initial_round_task
+                self._artist_lookup_last.clear()
                 self._signal_game_updated()
             self._stage_first_round(initial_round_task.result())
             await self._store_playback_preference(
@@ -606,6 +633,7 @@ class MusicQuizPlugin(PluginProvider):
                 self._quiz_type = quiz_strategy
                 self._answer_type = answer_strategy
                 self._next_round_task = initial_round_task
+                self._artist_lookup_last.clear()
                 self._schedule_presence_expiry(now)
                 if auto_start and _has_active_players(game, now):
                     self._schedule_replay_auto_start(game, now)
@@ -631,6 +659,7 @@ class MusicQuizPlugin(PluginProvider):
             self._game = None
             self._quiz_type = None
             self._answer_type = None
+            self._artist_lookup_last.clear()
             if uses_audio:
                 await self._stop_playback()
             await self._restore_venue_queue()
@@ -776,6 +805,63 @@ class MusicQuizPlugin(PluginProvider):
             submission = MultipleChoiceSubmission(suggestion_id=suggestion_id)
             return self._submit_player_answer(game, player, submission, answer_type)
 
+    async def artist_suggestions(
+        self,
+        player_id: str,
+        round_token: str,
+        artist_query: str,
+        artist_entries: list[str],
+    ) -> list[dict[str, str]]:
+        """
+        Return artist name suggestions matching the text a player typed so far.
+
+        Suggestions come from this game's own source pool, keyed by opaque ids
+        that only count within the game. The lookup stores no draft, broadcasts
+        nothing and reads no library items.
+
+        :param player_id: The player's private player_id.
+        :param round_token: Token of the answering round the player is typing for.
+        :param artist_query: Text typed by the player so far.
+        :param artist_entries: Artist names the player already locked in.
+        :return: At most ten matching suggestions, empty when none apply.
+        """
+        async with self._game_lock:
+            game, quiz_type, answer_type = self._require_game_strategies()
+            if game.answer_type != MusicQuizAnswerType.MULTI_ARTIST or not isinstance(
+                quiz_type, GuessTheArtistQuizType
+            ):
+                raise MusicQuizInvalidAnswerError(
+                    "Artist suggestions require a Guess the Artist game"
+                )
+            query, entries = _parse_artist_lookup(artist_query, artist_entries)
+            player = _get_player(game, player_id)
+            if game.phase != MusicQuizPhase.ANSWERING:
+                raise MusicQuizWrongPhaseError(
+                    "Artist suggestions are only available while a round is answering"
+                )
+            current_round = self._require_open_round(game, time.time())
+            if player.active_from_round > current_round.round_index:
+                raise MusicQuizNotActiveThisRoundError("Player is not active for this round")
+            answer_state = current_round.answer_state
+            if (
+                not isinstance(answer_state, MultiArtistRoundState)
+                or round_token != answer_state.round_token
+            ):
+                raise MusicQuizInvalidAnswerError("Round token does not match the current round")
+            if not game.config.artist_suggestions:
+                return []
+            if answer_type.is_player_complete(answer_state, player.player_id):
+                return []
+            now_monotonic = time.monotonic()
+            last_lookup = self._artist_lookup_last.get(player.player_id)
+            if (
+                last_lookup is not None
+                and now_monotonic - last_lookup < ARTIST_LOOKUP_MIN_INTERVAL_SECONDS
+            ):
+                return []
+            self._artist_lookup_last[player.player_id] = now_monotonic
+            return quiz_type.suggest_artists(query, entries)
+
     async def ready(self, player_id: str) -> dict[str, Any]:
         """
         Mark a player ready for the next round during reveal.
@@ -892,6 +978,20 @@ class MusicQuizPlugin(PluginProvider):
             raise InvalidDataError("Music Quiz game strategy identity mismatch")
         return game, self._quiz_type, self._answer_type
 
+    def _require_open_round(self, game: MusicQuizGame, now: float) -> MusicQuizRound:
+        """
+        Return the current answering round while its answer window is open.
+
+        :param game: Game whose current round is checked.
+        :param now: Server timestamp compared against the round's answer deadline.
+        """
+        current_round = get_current_round(game)
+        started_at = current_round.started_at
+        # the reveal timer can run late: the computed deadline stays authoritative
+        if started_at is None or now >= started_at + _answer_window(game, current_round):
+            raise MusicQuizWrongPhaseError("The round's answer window has closed")
+        return current_round
+
     def _submit_player_answer(
         self,
         game: MusicQuizGame,
@@ -908,6 +1008,12 @@ class MusicQuizPlugin(PluginProvider):
         :param answer_type: Answer strategy for the game.
         """
         submitted_at = time.time()
+        if (
+            game.answer_type == MusicQuizAnswerType.MULTI_ARTIST
+            and game.phase == MusicQuizPhase.ANSWERING
+        ):
+            # a late reveal timer must not stretch an artist round's window
+            self._require_open_round(game, submitted_at)
         submit_game_answer(game, player.player_id, submission, submitted_at, answer_type)
         self._refresh_player_presence(player, submitted_at)
         if all_active_players_complete(game, answer_type):
@@ -924,7 +1030,9 @@ class MusicQuizPlugin(PluginProvider):
             "created_at": game.created_at,
             "sources": [source.to_dict() for source in game.sources],
             "join_url": self._join_url or await self._get_join_url(),
-            "rounds": [_host_round(game_round, answer_type) for game_round in game.rounds],
+            "rounds": [
+                _host_state_round(game, game_round, answer_type) for game_round in game.rounds
+            ],
             "playback": _playback_summary(game),
         }
 
@@ -1169,6 +1277,7 @@ class MusicQuizPlugin(PluginProvider):
 
             for player_id in expired_player_ids:
                 remove_game_player(game, player_id, answer_type)
+                self._artist_lookup_last.pop(player_id, None)
 
             if (
                 game.phase == MusicQuizPhase.LOBBY
@@ -2464,6 +2573,54 @@ def _host_round(
         "ended_at": game_round.ended_at,
         "auto_advance_at": game_round.auto_advance_at,
     }
+
+
+def _host_state_round(
+    game: MusicQuizGame,
+    game_round: MusicQuizRound,
+    answer_type: QuizAnswerType,
+) -> dict[str, SerializableType]:
+    """
+    Return the host-visible view of one history round of the current game.
+
+    :param game: Game the round belongs to.
+    :param game_round: Round to serialize.
+    :param answer_type: Answer strategy for the game.
+    """
+    if game.answer_type == MusicQuizAnswerType.MULTI_ARTIST and game_round.ended_at is None:
+        # an unrevealed artist round still holds its credits and every locked
+        # guess, and the host display sits in the room: it gets the guest-safe
+        # view until the reveal, like every other client
+        redacted_round = _public_round(game, game_round, answer_type, revealed=False)
+        assert redacted_round is not None
+        return redacted_round
+    return _host_round(game_round, answer_type)
+
+
+def _parse_artist_lookup(
+    artist_query: str,
+    artist_entries: list[str],
+) -> tuple[str, list[str]]:
+    """
+    Return the validated bounds of an artist suggestion lookup.
+
+    :param artist_query: Text typed by the player so far.
+    :param artist_entries: Artist names the player already locked in.
+    """
+    if len(artist_query) > MAX_ARTIST_QUERY_LENGTH:
+        raise MusicQuizInvalidAnswerError(
+            f"Artist queries cannot exceed {MAX_ARTIST_QUERY_LENGTH} characters"
+        )
+    parsed_entries: list[str] = []
+    for entry in artist_entries:
+        if len(entry) > MAX_ARTIST_ENTRY_LENGTH:
+            raise MusicQuizInvalidAnswerError(
+                f"Artist entries cannot exceed {MAX_ARTIST_ENTRY_LENGTH} characters"
+            )
+        if not entry.strip():
+            raise MusicQuizInvalidAnswerError("Artist entries cannot be blank")
+        parsed_entries.append(entry.strip())
+    return artist_query.strip(), parsed_entries
 
 
 def _public_state(

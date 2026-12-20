@@ -82,14 +82,15 @@ _SECRET_KEY_SUFFIXES = (
     "private_key",
 )
 # a config values map (its secure entries can have any key), a guest join code or sign-in
-# code, and a PKCE code verifier
-_SECRET_KEYS = ("values", "code", "code_verifier")
+# code, and the free text a Music Quiz player typed into their answer
+_SECRET_KEYS = ("values", "code", "code_verifier", "artist_query", "artist_entries")
 _RE_JWT = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]*")
 # without \u escapes, every redaction needs one of these in the (lowercased) message text:
-# the end of a secret key, a whole secret key or a JWT
+# the end of a secret key, a whole secret key, a Music Quiz command or a JWT
 _SECRET_HINTS = (
     *(f'{suffix}"' for suffix in _SECRET_KEY_SUFFIXES),
     *(f'"{key}"' for key in _SECRET_KEYS),
+    "music_quiz/",
     "eyj",
 )
 
@@ -437,8 +438,9 @@ def redact_secrets(data: Any) -> Any:
     """
     Return a copy of API message data with its secrets replaced by a placeholder, for logging.
 
-    Hides every string under a secret-looking key (passwords, tokens, keys, join codes) or a
-    config ``values`` map, and every JWT. The keys and all other values stay readable.
+    Hides every string under a secret-looking key (passwords, tokens, keys, join
+    codes) or a config ``values`` map, every JWT, and the player credential of
+    Music Quiz commands. The keys and all other values stay readable.
 
     :param data: Decoded API message data (dicts, lists and scalars).
     """
@@ -863,25 +865,53 @@ def _convert_common_value(value: Any, value_type: Any) -> Any:
     return value
 
 
-def _redact_secrets(data: Any, secret: bool) -> Any:
+def _redact_secrets(data: Any, secret: bool, music_quiz: bool = False) -> Any:
     """
     Return decoded API message data with its secrets replaced by the placeholder.
 
     :param data: Decoded API message data (dicts, lists and scalars).
     :param secret: Whether every string in the data is a secret.
+    :param music_quiz: Whether the data belongs to a Music Quiz command, whose
+        player_id is a per-player credential rather than a speaker id.
     """
     if isinstance(data, str):
         if secret and data:
             return _REDACTED
         return _RE_JWT.sub(_REDACTED, data) if "eyJ" in data else data
     if isinstance(data, list):
-        return [_redact_secrets(item, secret) for item in data]
+        return [_redact_secrets(item, secret, music_quiz) for item in data]
     if isinstance(data, dict):
+        in_music_quiz = music_quiz or _is_music_quiz_data(data)
         return {
-            key: _redact_secrets(value, secret or _is_secret_key(key))
+            key: _redact_secrets(
+                value,
+                secret or _is_secret_key(key) or (in_music_quiz and key == "player_id"),
+                in_music_quiz,
+            )
             for key, value in data.items()
         }
     return data
+
+
+def _is_music_quiz_data(data: Mapping[str, Any]) -> bool:
+    """
+    Return whether decoded API message data belongs to a Music Quiz command.
+
+    A whole command message names its command; bare command arguments lack one,
+    so the artist answer and autocomplete requests are recognized by their round
+    token or nested answer type instead.
+
+    :param data: A decoded JSON object of an API message (part).
+    """
+    command = data.get("command")
+    if isinstance(command, str) and command.startswith("music_quiz/"):
+        return True
+    if "player_id" not in data:
+        return False
+    if "round_token" in data:
+        return True
+    submission = data.get("submission")
+    return isinstance(submission, Mapping) and submission.get("answer_type") == "multi_artist"
 
 
 def _is_secret_key(key: str) -> bool:

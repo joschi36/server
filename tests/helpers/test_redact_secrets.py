@@ -28,6 +28,8 @@ FAKE_JWT = "eyJmYWtl.eyJmYWtlLXBheWxvYWQ.ZmFrZS1zaWduYXR1cmU"
         "code",
         "Code",
         "code_verifier",
+        "artist_query",
+        "artist_entries",
         "Values",
     ],
 )
@@ -112,3 +114,81 @@ def test_json_message_with_escaped_key_is_redacted() -> None:
 def test_invalid_json_that_may_hold_a_secret_is_hidden() -> None:
     """Text that is no valid JSON is hidden as a whole when it could hold a secret."""
     assert redact_json_secrets(f'{{"password": "{FAKE_PASSWORD}"') == "<redacted>"
+
+
+def test_music_quiz_artist_lookup_args_are_hidden() -> None:
+    """An artist autocomplete request hides its credential and its typed text."""
+    args = {
+        "player_id": "quiz-player",
+        "round_token": "round-token",
+        "artist_query": "private guess",
+        "artist_entries": ["hidden artist"],
+    }
+    assert redact_secrets(args) == {
+        "player_id": "<redacted>",
+        "round_token": "<redacted>",
+        "artist_query": "<redacted>",
+        "artist_entries": ["<redacted>"],
+    }
+
+
+def test_music_quiz_artist_submission_args_are_hidden() -> None:
+    """Decoded artist submission arguments hide the credential and every guess."""
+    args = {
+        "player_id": "quiz-player",
+        "submission": {
+            "answer_type": "multi_artist",
+            "round_token": "round-token",
+            "action": "submit",
+            "artist_entries": ["private guess"],
+        },
+    }
+    assert redact_secrets(args) == {
+        "player_id": "<redacted>",
+        "submission": {
+            "answer_type": "multi_artist",
+            "round_token": "<redacted>",
+            "action": "submit",
+            "artist_entries": ["<redacted>"],
+        },
+    }
+
+
+def test_decoded_multiple_choice_args_stay_readable() -> None:
+    """Bare multiple-choice arguments cannot be told from playback arguments, so they stay readable."""
+    args = {
+        "player_id": "quiz-player",
+        "submission": {"answer_type": "multiple_choice", "suggestion_id": "correct_0"},
+    }
+    assert redact_secrets(args) == args
+
+
+def test_music_quiz_command_envelope_hides_the_player_credential() -> None:
+    """A whole Music Quiz command message hides the player credential in its arguments."""
+    for command in (
+        "music_quiz/artist_suggestions",
+        "music_quiz/submit_answer",
+        "music_quiz/state",
+    ):
+        message = json_dumps(
+            {"message_id": "1", "command": command, "args": {"player_id": "quiz-player"}}
+        )
+        assert json_loads(redact_json_secrets(message)) == {
+            "message_id": "1",
+            "command": command,
+            "args": {"player_id": "<redacted>"},
+        }
+
+
+def test_ordinary_playback_player_id_stays_readable() -> None:
+    """The player_id of an ordinary playback command is a speaker id and stays readable."""
+    args = {"player_id": "media_player.kitchen", "option": "replace"}
+    assert redact_secrets(args) == args
+    message = json_dumps(
+        {"message_id": "1", "command": "player_queues/cmd_play_media", "args": args}
+    )
+    assert json_loads(redact_json_secrets(message)) == {
+        "message_id": "1",
+        "command": "player_queues/cmd_play_media",
+        "args": args,
+    }
