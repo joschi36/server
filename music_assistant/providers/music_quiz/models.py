@@ -140,6 +140,8 @@ class MusicQuizConfig(DataClassDictMixin):
     # title-reveal specific; other quiz types ignore these
     hint_speed: TitleRevealHintSpeed = TitleRevealHintSpeed.NORMAL
     typo_tolerance: TitleRevealTypoTolerance = TitleRevealTypoTolerance.NORMAL
+    # guess-the-artist specific; other quiz types ignore this
+    artist_suggestions: bool = True
 
 
 @dataclass
