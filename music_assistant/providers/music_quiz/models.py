@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal, TypedDict
@@ -30,6 +31,7 @@ class MusicQuizAnswerType(StrEnum):
     MULTIPLE_CHOICE = "multiple_choice"
     TIMELINE = "timeline"
     HINT_TEXT = "hint_text"
+    MULTI_ARTIST = "multi_artist"
 
 
 class MusicQuizDifficulty(StrEnum):
@@ -488,6 +490,38 @@ class ArtistCredit(DataClassDictMixin):
         """Mashumaro configuration."""
 
         forbid_extra_keys = True
+
+
+@dataclass
+class MultiArtistAnswer(DataClassDictMixin):
+    """A locked player answer for a multi-artist round."""
+
+    player_id: str
+    artist_entries: list[str]
+    skipped: bool
+    answered_at: float
+    # canonical labels of the credits the locked entries matched, filled at reveal
+    matched_artists: list[str] = field(default_factory=list)
+    points: int = 0
+
+    class Config(BaseConfig):
+        """Mashumaro configuration."""
+
+        forbid_extra_keys = True
+
+
+@dataclass
+class MultiArtistRoundState(QuizRoundAnswerState):
+    """Persisted state for a multi-artist round."""
+
+    answer_type: Literal[MusicQuizAnswerType.MULTI_ARTIST] = field(
+        default=MusicQuizAnswerType.MULTI_ARTIST,
+        init=False,
+    )
+    credits: list[ArtistCredit]
+    # submission token scoped to this round: a submission must carry it to apply here
+    round_token: str = field(default_factory=lambda: secrets.token_urlsafe(16))
+    answers: dict[str, MultiArtistAnswer] = field(default_factory=dict)
 
 
 @dataclass

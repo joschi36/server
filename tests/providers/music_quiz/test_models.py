@@ -12,6 +12,9 @@ from mashumaro.exceptions import ExtraKeysError, InvalidFieldValue
 
 from music_assistant.helpers.shared_playback import SharedPlaybackMode
 from music_assistant.providers.music_quiz.models import (
+    ArtistCredit,
+    MultiArtistAnswer,
+    MultiArtistRoundState,
     MultipleChoiceAnswer,
     MultipleChoiceRoundState,
     MultipleChoiceSuggestion,
@@ -473,3 +476,94 @@ assert isinstance(game_round.answer_state, module.MultipleChoiceRoundState)
         capture_output=True,
         text=True,
     )
+
+
+def test_round_trip() -> None:
+    """Round-trip strict multi-artist state through the common round model."""
+    game_round = MusicQuizRound(
+        round_index=0,
+        answer_label="Daft Punk, Kanye West - Stronger",
+        answer_state=MultiArtistRoundState(
+            credits=[ArtistCredit(label="Daft Punk", aliases=["Punk, Daft"])],
+            round_token="round-token",
+            answers={
+                "p1": MultiArtistAnswer(
+                    player_id="p1",
+                    artist_entries=["Daft Punk"],
+                    skipped=False,
+                    answered_at=12.0,
+                    matched_artists=["Daft Punk"],
+                    points=750,
+                )
+            },
+        ),
+        track_uri="library://track/1",
+        started_at=10.0,
+        ended_at=12.0,
+    )
+
+    serialized = game_round.to_dict()
+
+    assert serialized["answer_state"] == {
+        "answer_type": "multi_artist",
+        "credits": [{"label": "Daft Punk", "aliases": ["Punk, Daft"]}],
+        "round_token": "round-token",
+        "answers": {
+            "p1": {
+                "player_id": "p1",
+                "artist_entries": ["Daft Punk"],
+                "skipped": False,
+                "answered_at": 12.0,
+                "matched_artists": ["Daft Punk"],
+                "points": 750,
+            }
+        },
+    }
+    restored = MusicQuizRound.from_dict(serialized)
+
+    assert restored == game_round
+    assert isinstance(restored.answer_state, MultiArtistRoundState)
+    assert restored.answer_state.answer_type is MusicQuizAnswerType.MULTI_ARTIST
+
+
+@pytest.mark.parametrize(
+    "answer_state",
+    [
+        {"answer_type": "multi_artist", "round_token": "round-token", "answers": {}},
+        {
+            "answer_type": "multi_artist",
+            "credits": [{"label": "Daft Punk", "aliases": []}],
+            "round_token": "round-token",
+            "answers": {},
+            "extra": True,
+        },
+        {
+            "answer_type": "multi_artist",
+            "credits": [{"label": "Daft Punk", "aliases": []}],
+            "round_token": "round-token",
+            "answers": {
+                "p1": {
+                    "player_id": "p1",
+                    "artist_entries": ["Daft Punk"],
+                    "skipped": False,
+                    "answered_at": 12.0,
+                    "matched_artists": [],
+                    "points": 0,
+                    "extra": True,
+                }
+            },
+        },
+    ],
+)
+def test_multi_artist_round_state_rejects_invalid_data(
+    answer_state: dict[str, object],
+) -> None:
+    """Reject missing and extra data in persisted multi-artist round state."""
+    with pytest.raises(InvalidFieldValue):
+        MusicQuizRound.from_dict(
+            {
+                "round_index": 0,
+                "answer_label": "Daft Punk",
+                "answer_state": answer_state,
+            }
+        )

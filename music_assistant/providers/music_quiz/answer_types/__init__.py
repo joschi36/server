@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from music_assistant.providers.music_quiz.answer_types.base import QuizAnswerType
 from music_assistant.providers.music_quiz.answer_types.hint_text import HintTextAnswerType
+from music_assistant.providers.music_quiz.answer_types.multi_artist import (
+    MultiArtistAnswerType,
+)
 from music_assistant.providers.music_quiz.answer_types.multiple_choice import (
     MultipleChoiceAnswerType,
 )
@@ -15,6 +18,7 @@ ANSWER_TYPES: dict[MusicQuizAnswerType, type[QuizAnswerType]] = {
     MusicQuizAnswerType.MULTIPLE_CHOICE: MultipleChoiceAnswerType,
     MusicQuizAnswerType.TIMELINE: TimelineAnswerType,
     MusicQuizAnswerType.HINT_TEXT: HintTextAnswerType,
+    MusicQuizAnswerType.MULTI_ARTIST: MultiArtistAnswerType,
 }
 
 
