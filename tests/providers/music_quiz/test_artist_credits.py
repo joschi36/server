@@ -134,7 +134,9 @@ def test_effective_credits() -> None:
 
     # a guest named only in the title stays uncredited
     guest = _track([_artist("weeknd", "The Weeknd")], name="Starboy (feat. Daft Punk)")
-    assert build_artist_credits(guest) == [ArtistCredit(label="The Weeknd", aliases=["weeknd, the"])]
+    assert build_artist_credits(guest) == [
+        ArtistCredit(label="The Weeknd", aliases=["weeknd, the"])
+    ]
 
     # repeated entries never earn extra credit or duplicate aliases
     repeated = _track(

@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import ExternalID
-from music_assistant_models.media_items import Artist, ItemMapping, Track
 
 from music_assistant.providers.music_quiz.matching import (
     compare_free_text_answer,
     normalize_guess,
 )
 from music_assistant.providers.music_quiz.models import ArtistCredit
+
+if TYPE_CHECKING:
+    from music_assistant_models.media_items import Artist, ItemMapping, Track
 
 # residual-graph distance of a node no augmenting path has reached yet
 _UNREACHABLE_DISTANCE = 1 << 30
@@ -46,7 +49,10 @@ def build_artist_credits(track: Track) -> list[ArtistCredit]:
     return [_credit_from_names(entries) for entries in display_groups.values()]
 
 
-def match_artist_credits(entries: list[str], credits: list[ArtistCredit]) -> list[str]:
+def match_artist_credits(
+    entries: list[str],
+    credits: list[ArtistCredit],  # noqa: A002 - the plan pins this parameter name
+) -> list[str]:
     """
     Return the labels of the credits the given guesses answer, in credit order.
 
@@ -99,7 +105,10 @@ def _unique_guesses(entries: list[str]) -> list[str]:
     return [unique_guesses[key] for key in sorted(unique_guesses)]
 
 
-def _guess_credit_edges(guesses: list[str], credits: list[ArtistCredit]) -> list[dict[int, int]]:
+def _guess_credit_edges(
+    guesses: list[str],
+    credits: list[ArtistCredit],  # noqa: A002 - matches match_artist_credits
+) -> list[dict[int, int]]:
     """
     Return, per guess, the cost of answering each credit (0 exact, 1 typo match).
 
@@ -147,9 +156,7 @@ def _maximum_credit_assignment(edges: list[dict[int, int]], credit_count: int) -
         for guess_index in range(len(edges)):
             if guess_index in assignment:
                 continue
-            path = _cheapest_augmenting_path(
-                guess_index, edges, assignment, credit_owner, credit_count
-            )
+            path = _cheapest_augmenting_path(guess_index, edges, credit_owner, credit_count)
             if path is None:
                 continue
             cost, target_credit, chain = path
@@ -168,7 +175,6 @@ def _maximum_credit_assignment(edges: list[dict[int, int]], credit_count: int) -
 def _cheapest_augmenting_path(
     source_guess: int,
     edges: list[dict[int, int]],
-    assignment: dict[int, int],
     credit_owner: dict[int, int],
     credit_count: int,
 ) -> tuple[int, int, list[int]] | None:
@@ -180,7 +186,6 @@ def _cheapest_augmenting_path(
 
     :param source_guess: Index of the unmatched guess the path starts at.
     :param edges: Per-guess credit reachability with costs.
-    :param assignment: Guess-to-credit assignment built so far.
     :param credit_owner: Reverse of the assignment built so far.
     :param credit_count: Number of credits the guesses are held against.
     """
