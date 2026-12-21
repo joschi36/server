@@ -7,7 +7,7 @@ venue mode, on every guest's own device in remote mode).
 
 ## Layout
 
-- `__init__.py`: the plugin — API commands, game lifecycle (create, start,
+- `__init__.py`: the plugin. API commands, game lifecycle (create, start,
   reveal, next, reset, delete), playback staging and every state serialization
   a client sees.
 - `game.py`: state mutations on `MusicQuizGame` (join, submit, reveal, advance),
@@ -74,9 +74,9 @@ Everything a guest can see is built from one guest-safe projection:
   `artist_query`/`artist_entries` a player typed) as secrets for Music Quiz
   command envelopes, while ordinary playback commands keep their speaker
   ids readable.
-- Protected round data — the song title, track URI, image, correct answers,
-  artist credits and every locked guess — joins a payload only once the round
-  is revealed. This includes the host display: an unrevealed artist round is
+- Protected round data joins a payload only once the round is revealed. This
+  covers the song title, track URI, image, correct answers, artist credits and
+  every locked guess. This includes the host display: an unrevealed artist round is
   serialized through the guest-safe projection in the host state too, so the
   screen in the room cannot spoil the answer; revealed history is fully
   available to the host again.
